@@ -14,10 +14,5 @@ Built for the Agentic AI Hackathon on a **100% free, open stack** (works immedia
 - **Transparent Agent Execution Trace**: Inspect every sub-agent step (`ConstraintParser`, `WeatherSentinel`, `GeoClusterer`, `RouteOptimizer`, `HoursAuditor`, `BackupMatcher`, `DisruptionSolver`, `BudgetReconciler`).
 - **LinkedIn Snapshot Card Export**: One-click PNG summary card rendered via HTML5 Canvas.
 
-## Run Locally
-```bash
-npm install
-npm run dev
-```
 
 
