@@ -20,4 +20,4 @@ npm install
 npm run dev
 ```
 
-See [3_DAY_PLAN.md](./3_DAY_PLAN.md) for the Day 1–3 build split and LinkedIn launch strategy.
+
