@@ -16,15 +16,3 @@ Built for the **Agentic AI Hackathon conducted by Product Space** on a **100% fr
 - `src/agent/` — Multi-agent planning, live data fetching, OSRM routing, 2-opt optimizer, conflict auditor, 3-branch disruption solver, and copilot tool router.
 - `api/` — Lightweight **Vercel Serverless Functions** (`/api/geocode`, `/api/plan`, `/api/chat`) so deployed visitors get reliable Nominatim geocoding and optional server-side Gemini AI **without entering their own API key**.
 
-## Run Locally
-```bash
-git clone https://github.com/manoharp25/travelpilot.git
-cd travelpilot
-npm install
-npm run dev
-```
-
-## Deploy Free on Vercel (Day 3)
-1. Import `manoharp25/travelpilot` at https://vercel.com/new
-2. *(Optional)* Add `GEMINI_API_KEY` in Environment Variables (free from https://aistudio.google.com) — unlocks live Gemini AI for every visitor automatically.
-3. Click **Deploy** — zero database, zero credit card, zero cold-start sleep!
