@@ -38,7 +38,11 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
 
   const dest = getDestinationById(draft.destinationId);
   const rate = CURRENCY_RATES_FROM_USD[draft.displayCurrency];
-  const displayBudget = Math.round(draft.totalBudgetUSD * rate);
+  const [budgetText, setBudgetText] = useState<string>(() =>
+    String(Math.round(initial.totalBudgetUSD * CURRENCY_RATES_FROM_USD[initial.displayCurrency]))
+  );
+  const budgetMin = draft.displayCurrency === 'INR' ? 500 : draft.displayCurrency === 'JPY' ? 1000 : 10;
+  const budgetStep = draft.displayCurrency === 'INR' ? 500 : draft.displayCurrency === 'JPY' ? 1000 : 10;
 
   const toggleInterest = (tag: InterestTag) => {
     setDraft((prev) => {
@@ -66,13 +70,17 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
     setSearchMsg(`Fetching real landmarks, coordinates, & photos for ${city.name}…`);
     const catalog = await buildDynamicDestination(city);
     setAllDests(getAllDestinations());
-    setDraft((prev) => ({
-      ...prev,
-      destinationId: catalog.id,
-      customDestinationName: catalog.name,
-      hotelId: catalog.hotels[0].id,
-      displayCurrency: catalog.defaultCurrency,
-    }));
+    setDraft((prev) => {
+      const newRate = CURRENCY_RATES_FROM_USD[catalog.defaultCurrency];
+      setBudgetText(String(Math.round(prev.totalBudgetUSD * newRate)));
+      return {
+        ...prev,
+        destinationId: catalog.id,
+        customDestinationName: catalog.name,
+        hotelId: catalog.hotels[0].id,
+        displayCurrency: catalog.defaultCurrency,
+      };
+    });
     setSearchResults([]);
     setCityQuery('');
     setBuildingCity(false);
@@ -166,6 +174,8 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
                 value={draft.destinationId}
                 onChange={(e) => {
                   const newDest = getDestinationById(e.target.value);
+                  const newRate = CURRENCY_RATES_FROM_USD[newDest.defaultCurrency];
+                  setBudgetText(String(Math.round(draft.totalBudgetUSD * newRate)));
                   setDraft((prev) => ({
                     ...prev,
                     destinationId: newDest.id,
@@ -267,7 +277,12 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
               <select
                 id="setup-currency"
                 value={draft.displayCurrency}
-                onChange={(e) => setDraft({ ...draft, displayCurrency: e.target.value as CurrencyCode })}
+                onChange={(e) => {
+                  const nextCur = e.target.value as CurrencyCode;
+                  const nextRate = CURRENCY_RATES_FROM_USD[nextCur];
+                  setBudgetText(String(Math.round(draft.totalBudgetUSD * nextRate)));
+                  setDraft({ ...draft, displayCurrency: nextCur });
+                }}
               >
                 <option value="INR">INR (₹)</option>
                 <option value="USD">USD ($)</option>
@@ -283,12 +298,25 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
               <input
                 id="setup-budget"
                 type="number"
-                min={200}
-                step={50}
-                value={displayBudget}
+                min={budgetMin}
+                step={budgetStep}
+                placeholder={`e.g., ${draft.displayCurrency === 'INR' ? '5000' : '300'}`}
+                value={budgetText}
                 onChange={(e) => {
-                  const val = Number(e.target.value) || 500;
-                  setDraft({ ...draft, totalBudgetUSD: Math.max(150, val / rate) });
+                  const raw = e.target.value;
+                  setBudgetText(raw);
+                  const num = Number(raw);
+                  if (raw !== '' && !Number.isNaN(num) && num >= 0) {
+                    setDraft({ ...draft, totalBudgetUSD: Math.max(1, num / rate) });
+                  }
+                }}
+                onBlur={() => {
+                  const num = Number(budgetText);
+                  if (budgetText.trim() === '' || Number.isNaN(num) || num < budgetMin) {
+                    const safe = Math.max(budgetMin, Number.isNaN(num) ? budgetMin : num);
+                    setBudgetText(String(safe));
+                    setDraft({ ...draft, totalBudgetUSD: Math.max(1, safe / rate) });
+                  }
                 }}
               />
             </div>
