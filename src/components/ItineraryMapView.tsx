@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRightLeft,
+  ArrowUp,
   Car,
   Clock,
   CloudRain,
@@ -10,14 +12,17 @@ import {
   Footprints,
   Lock,
   MapPin,
+  Play,
+  Plus,
   RefreshCw,
   ShieldCheck,
+  Square,
   Sun,
   Train,
   Zap,
 } from 'lucide-react';
-import type { DayPlan, DisruptionEvent, ScheduleConflict, TripState } from '../types';
-import { formatMoney, formatShortDate } from '../agent/geo';
+import type { DayPlan, DisruptionEvent, LatLng, ScheduleConflict, TripState } from '../types';
+import { fetchOsrmPolyline, formatMoney, formatShortDate } from '../agent/geo';
 
 const DAY_COLORS = ['#0f4c81', '#0c7457', '#b45309', '#8c2f39', '#3d5a80', '#2d6a4f'];
 
@@ -28,6 +33,9 @@ interface Props {
   onSwapBackup: (slotId: string, backupPlaceId: string) => void;
   onTriggerDisruption: (event: DisruptionEvent) => void;
   onReoptimize: () => void;
+  onMoveSlot: (dayNumber: number, fromIdx: number, toIdx: number) => void;
+  onMoveSlotToDay: (slotId: string, targetDayNumber: number) => void;
+  onOpenAddActivity: () => void;
 }
 
 function WeatherIcon({ condition }: { condition: DayPlan['weather']['condition'] }) {
@@ -49,15 +57,23 @@ export function ItineraryMapView({
   onSwapBackup,
   onTriggerDisruption,
   onReoptimize,
+  onMoveSlot,
+  onMoveSlotToDay,
+  onOpenAddActivity,
 }: Props) {
   const mapElRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const replayMarkerRef = useRef<L.Marker | null>(null);
+  const replayTimerRef = useRef<number | null>(null);
   const [showAllDays, setShowAllDays] = useState(false);
+  const [roadCoords, setRoadCoords] = useState<LatLng[] | null>(null);
+  const [roadSource, setRoadSource] = useState<'osrm' | 'straight'>('straight');
+  const [replaying, setReplaying] = useState(false);
+  const [replaySlotIdx, setReplaySlotIdx] = useState<number | null>(null);
 
   const cur = trip.constraints.displayCurrency;
-  const activeDay =
-    trip.days.find((d) => d.dayNumber === activeDayNumber) ?? trip.days[0];
+  const activeDay = trip.days.find((d) => d.dayNumber === activeDayNumber) ?? trip.days[0];
   const dayConflicts = trip.conflicts.filter((c) => c.dayNumber === activeDay.dayNumber);
 
   // Initialize Leaflet map once
@@ -80,13 +96,58 @@ export function ItineraryMapView({
     mapRef.current = map;
 
     return () => {
+      if (replayTimerRef.current) window.clearInterval(replayTimerRef.current);
       map.remove();
       mapRef.current = null;
       layerGroupRef.current = null;
+      replayMarkerRef.current = null;
     };
   }, []);
 
-  // Redraw pins & route lines when day / trip changes
+  // Fetch real OSRM curvy road polyline for active single day
+  useEffect(() => {
+    let cancelled = false;
+    const activeSlots = activeDay.activities.filter((a) => a.status !== 'cancelled');
+    if (showAllDays || activeSlots.length === 0) {
+      setRoadCoords(null);
+      setRoadSource('straight');
+      return;
+    }
+    const waypoints: LatLng[] = [
+      trip.hotel.coords,
+      ...activeSlots.map((a) => a.place.coords),
+      trip.hotel.coords,
+    ];
+    fetchOsrmPolyline(waypoints).then((geom) => {
+      if (cancelled) return;
+      if (geom && geom.length > 2) {
+        setRoadCoords(geom);
+        setRoadSource('osrm');
+      } else {
+        setRoadCoords(null);
+        setRoadSource('straight');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [trip.hotel.coords, activeDay, showAllDays]);
+
+  // Stop replay if day or trip changes
+  useEffect(() => {
+    if (replayTimerRef.current) {
+      window.clearInterval(replayTimerRef.current);
+      replayTimerRef.current = null;
+    }
+    if (replayMarkerRef.current) {
+      replayMarkerRef.current.remove();
+      replayMarkerRef.current = null;
+    }
+    setReplaying(false);
+    setReplaySlotIdx(null);
+  }, [activeDayNumber, trip.destination.id, trip.version]);
+
+  // Redraw pins & route lines when day / trip / OSRM geometry changes
   useEffect(() => {
     const map = mapRef.current;
     const group = layerGroupRef.current;
@@ -95,7 +156,6 @@ export function ItineraryMapView({
     group.clearLayers();
     const bounds: L.LatLngExpression[] = [];
 
-    // Hotel marker
     const hotelIcon = L.divIcon({
       className: '',
       html: `<div class="tp-hotel-pin" title="Hotel">H</div>`,
@@ -116,19 +176,23 @@ export function ItineraryMapView({
       const activeSlots = day.activities.filter((a) => a.status !== 'cancelled');
       if (activeSlots.length === 0) continue;
 
-      const optCoords: L.LatLngExpression[] = [
+      const straightCoords: L.LatLngExpression[] = [
         [trip.hotel.coords.lat, trip.hotel.coords.lng],
         ...activeSlots.map((a) => [a.place.coords.lat, a.place.coords.lng] as L.LatLngExpression),
         [trip.hotel.coords.lat, trip.hotel.coords.lng],
       ];
 
-      // Draw dashed "unoptimized naive zigzag" baseline for active single day
+      // Draw dashed naive baseline for single active day
       if (!showAllDays && activeSlots.length >= 3) {
         const byDist = [...activeSlots].sort((a, b) => {
-          const da =
-            Math.hypot(a.place.coords.lat - trip.hotel.coords.lat, a.place.coords.lng - trip.hotel.coords.lng);
-          const db =
-            Math.hypot(b.place.coords.lat - trip.hotel.coords.lat, b.place.coords.lng - trip.hotel.coords.lng);
+          const da = Math.hypot(
+            a.place.coords.lat - trip.hotel.coords.lat,
+            a.place.coords.lng - trip.hotel.coords.lng
+          );
+          const db = Math.hypot(
+            b.place.coords.lat - trip.hotel.coords.lat,
+            b.place.coords.lng - trip.hotel.coords.lng
+          );
           return da - db;
         });
         const zigzag: L.LatLngExpression[] = [[trip.hotel.coords.lat, trip.hotel.coords.lng]];
@@ -148,24 +212,29 @@ export function ItineraryMapView({
           color: '#9ca3af',
           weight: 2,
           dashArray: '6,7',
-          opacity: 0.65,
+          opacity: 0.6,
         }).addTo(group);
       }
 
-      // Draw solid optimized route polyline
-      L.polyline(optCoords, {
+      // Draw real OSRM road route if available, else straight optimized loop
+      const drawCoords: L.LatLngExpression[] =
+        !showAllDays && roadCoords && roadCoords.length > 2
+          ? roadCoords.map((c) => [c.lat, c.lng] as L.LatLngExpression)
+          : straightCoords;
+
+      L.polyline(drawCoords, {
         color,
-        weight: showAllDays ? 2.8 : 3.6,
-        opacity: 0.9,
+        weight: showAllDays ? 2.8 : 4,
+        opacity: 0.92,
       }).addTo(group);
 
-      // Draw numbered pins
       activeSlots.forEach((slot, idx) => {
         const isConflict = trip.conflicts.some((c) => c.slotId === slot.slotId);
         const bg = isConflict ? '#b83227' : color;
+        const activeRing = replaySlotIdx === idx && !showAllDays ? 'tp-pin-active' : '';
         const icon = L.divIcon({
           className: '',
-          html: `<div class="tp-pin" style="background:${bg}">${idx + 1}</div>`,
+          html: `<div class="tp-pin ${activeRing}" style="background:${bg}">${idx + 1}</div>`,
           iconSize: [28, 28],
           iconAnchor: [14, 14],
         });
@@ -181,12 +250,88 @@ export function ItineraryMapView({
       });
     }
 
-    if (bounds.length >= 2) {
+    if (bounds.length >= 2 && !replaying) {
       map.fitBounds(L.latLngBounds(bounds), { padding: [36, 36], maxZoom: 14 });
-    } else {
+    } else if (bounds.length < 2) {
       map.setView([trip.destination.center.lat, trip.destination.center.lng], trip.destination.defaultZoom);
     }
-  }, [trip, activeDay, showAllDays, cur]);
+  }, [trip, activeDay, showAllDays, cur, roadCoords, replaySlotIdx, replaying]);
+
+  const toggleReplay = () => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (replaying || replayTimerRef.current !== null) {
+      if (replayTimerRef.current !== null) {
+        window.clearInterval(replayTimerRef.current);
+        replayTimerRef.current = null;
+      }
+      if (replayMarkerRef.current) {
+        replayMarkerRef.current.remove();
+        replayMarkerRef.current = null;
+      }
+      setReplaying(false);
+      setReplaySlotIdx(null);
+      return;
+    }
+
+    const activeSlots = activeDay.activities.filter((a) => a.status !== 'cancelled');
+    if (activeSlots.length === 0) return;
+    setShowAllDays(false);
+    setReplaying(true);
+
+    const path: LatLng[] =
+      roadCoords && roadCoords.length > 4
+        ? roadCoords
+        : [trip.hotel.coords, ...activeSlots.map((a) => a.place.coords), trip.hotel.coords];
+
+    // Downsample to ~55 smooth steps
+    const step = Math.max(1, Math.floor(path.length / 55));
+    const sampled: LatLng[] = [];
+    for (let i = 0; i < path.length; i += step) sampled.push(path[i]);
+    sampled.push(path[path.length - 1]);
+
+    const beacon = L.divIcon({
+      className: '',
+      html: `<div class="tp-replay-beacon"></div>`,
+      iconSize: [18, 18],
+      iconAnchor: [9, 9],
+    });
+    const marker = L.marker([sampled[0].lat, sampled[0].lng], { icon: beacon, zIndexOffset: 1000 }).addTo(map);
+    replayMarkerRef.current = marker;
+
+    let i = 0;
+    let lastIdx = -1;
+    replayTimerRef.current = window.setInterval(() => {
+      i++;
+      if (i >= sampled.length) {
+        if (replayTimerRef.current !== null) window.clearInterval(replayTimerRef.current);
+        replayTimerRef.current = null;
+        marker.remove();
+        replayMarkerRef.current = null;
+        setReplaying(false);
+        setReplaySlotIdx(null);
+        return;
+      }
+      const pt = sampled[i];
+      marker.setLatLng([pt.lat, pt.lng]);
+
+      // Only trigger React state update when the traveler reaches a new stop
+      let nearestIdx = 0;
+      let nearestDist = Infinity;
+      activeSlots.forEach((s, idx) => {
+        const d = Math.hypot(s.place.coords.lat - pt.lat, s.place.coords.lng - pt.lng);
+        if (d < nearestDist) {
+          nearestDist = d;
+          nearestIdx = idx;
+        }
+      });
+      if (nearestIdx !== lastIdx) {
+        lastIdx = nearestIdx;
+        setReplaySlotIdx(nearestIdx);
+      }
+    }, 110);
+  };
 
   const slotConflicts = (slotId: string): ScheduleConflict[] =>
     trip.conflicts.filter((c) => c.slotId === slotId);
@@ -246,7 +391,7 @@ export function ItineraryMapView({
                 <strong className="mono">{formatMoney(activeDay.dayCostUSD, cur)}</strong>
               </div>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span
                 className={`wx-badge ${
                   activeDay.weather.condition === 'storm'
@@ -259,6 +404,14 @@ export function ItineraryMapView({
                 <WeatherIcon condition={activeDay.weather.condition} />
                 {activeDay.weather.label} · {activeDay.weather.tempHighC}°C ({activeDay.weather.precipProb}%)
               </span>
+              <button
+                id="add-activity-btn"
+                className="btn btn-dark btn-sm"
+                onClick={onOpenAddActivity}
+              >
+                <Plus size={12} />
+                Add Stop
+              </button>
             </div>
           </div>
 
@@ -285,10 +438,10 @@ export function ItineraryMapView({
               const backup = slot.backupPlaceId
                 ? trip.destination.places.find((p) => p.id === slot.backupPlaceId)
                 : undefined;
+              const isReplayingThis = replaySlotIdx === idx;
 
               return (
                 <div key={slot.slotId}>
-                  {/* Inter-activity travel connector */}
                   <div className="travel-connector">
                     <span className="travel-chip">
                       <TransitIcon mode={slot.travelModeFromPrev} />
@@ -298,11 +451,10 @@ export function ItineraryMapView({
                     </span>
                   </div>
 
-                  {/* Activity Card */}
                   <div
                     className={`slot-row ${sConflicts.length > 0 ? 'has-conflict' : ''} ${
                       slot.status === 'swapped' ? 'swapped' : ''
-                    }`}
+                    } ${isReplayingThis ? 'replaying' : ''}`}
                   >
                     <div
                       className="slot-index"
@@ -323,10 +475,30 @@ export function ItineraryMapView({
                         <div>
                           <div className="slot-name">{slot.place.name}</div>
                         </div>
-                        <div className="slot-cost">
-                          {slot.place.costUSD === 0
-                            ? 'Free'
-                            : formatMoney(slot.place.costUSD * trip.constraints.travelers, cur)}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <div className="slot-cost">
+                            {slot.place.costUSD === 0
+                              ? 'Free'
+                              : formatMoney(slot.place.costUSD * trip.constraints.travelers, cur)}
+                          </div>
+                          <button
+                            className="icon-mini-btn"
+                            title="Move earlier"
+                            aria-label={`Move ${slot.place.name} earlier`}
+                            disabled={idx === 0}
+                            onClick={() => onMoveSlot(activeDay.dayNumber, idx, idx - 1)}
+                          >
+                            <ArrowUp size={12} />
+                          </button>
+                          <button
+                            className="icon-mini-btn"
+                            title="Move later"
+                            aria-label={`Move ${slot.place.name} later`}
+                            disabled={idx === activeDay.activities.length - 1}
+                            onClick={() => onMoveSlot(activeDay.dayNumber, idx, idx + 1)}
+                          >
+                            <ArrowDown size={12} />
+                          </button>
                         </div>
                       </div>
                       <div className="slot-desc">{slot.place.description}</div>
@@ -380,6 +552,20 @@ export function ItineraryMapView({
                           )}
                         </div>
                         <div className="slot-btns">
+                          {trip.days.length > 1 && (
+                            <select
+                              className="day-move-select"
+                              aria-label={`Move ${slot.place.name} to day`}
+                              value={activeDay.dayNumber}
+                              onChange={(e) => onMoveSlotToDay(slot.slotId, Number(e.target.value))}
+                            >
+                              {trip.days.map((d) => (
+                                <option key={d.dayNumber} value={d.dayNumber}>
+                                  Day {d.dayNumber}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                           {backup && (
                             <button
                               id={`swap-${slot.slotId}`}
@@ -388,7 +574,7 @@ export function ItineraryMapView({
                               title={`Swap with ${backup.name}`}
                             >
                               <ArrowRightLeft size={12} />
-                              Swap Backup
+                              Swap
                             </button>
                           )}
                           <button
@@ -399,12 +585,12 @@ export function ItineraryMapView({
                                 dayNumber: activeDay.dayNumber,
                                 slotId: slot.slotId,
                                 label: `Cancel ${slot.place.name}`,
-                                description: `Simulate cancelling or closing ${slot.place.name} and watch the agent resolve downstream gaps.`,
+                                description: `Simulate cancelling or closing ${slot.place.name} and watch 3 recovery branches.`,
                               })
                             }
                           >
                             <Zap size={12} />
-                            What-If Cancel
+                            Cancel
                           </button>
                         </div>
                       </div>
@@ -416,24 +602,36 @@ export function ItineraryMapView({
           </div>
         </div>
 
-        {/* Right: Sticky Live Route Map + Optimization Telemetry */}
+        {/* Right: Sticky Live Route Map + Animated Replay + Telemetry */}
         <div className="map-sticky">
           <div className="map-card">
             <div className="map-header">
               <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
                 <MapPin size={14} color="#0f4c81" />
-                {showAllDays ? `Full ${trip.days.length}-Day Route Map` : `Day ${activeDay.dayNumber} Live Route`}
+                {showAllDays ? `Full ${trip.days.length}-Day Route` : `Day ${activeDay.dayNumber} Live Route`}
+                {!showAllDays && (
+                  <span className="tag" style={{ fontSize: 10, padding: '1px 6px' }}>
+                    {roadSource === 'osrm' ? 'OSRM Roads' : 'Direct'}
+                  </span>
+                )}
               </div>
               <div style={{ display: 'flex', gap: 6 }}>
-                <button
-                  className="btn btn-subtle btn-sm"
-                  onClick={() => setShowAllDays((v) => !v)}
-                >
-                  {showAllDays ? 'Single Day' : 'All Days'}
+                {!showAllDays && (
+                  <button
+                    id="replay-day-btn"
+                    className={`btn btn-sm ${replaying ? 'btn-danger-soft' : 'btn-primary'}`}
+                    onClick={toggleReplay}
+                    title="Animate traveler moving through the day's route"
+                  >
+                    {replaying ? <Square size={11} /> : <Play size={11} />}
+                    {replaying ? 'Stop' : 'Play Day'}
+                  </button>
+                )}
+                <button className="btn btn-subtle btn-sm" onClick={() => setShowAllDays((v) => !v)}>
+                  {showAllDays ? 'Single' : 'All'}
                 </button>
-                <button className="btn btn-ghost btn-sm" onClick={onReoptimize}>
+                <button className="btn btn-ghost btn-sm" onClick={onReoptimize} title="Re-run 2-opt optimizer">
                   <RefreshCw size={12} />
-                  Re-optimize
                 </button>
               </div>
             </div>
@@ -442,12 +640,12 @@ export function ItineraryMapView({
               <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
                 <span className="legend-item">
                   <span className="legend-line-solid" />
-                  2-opt Optimized
+                  {roadSource === 'osrm' ? 'OSRM Optimized' : '2-opt Optimized'}
                 </span>
                 {!showAllDays && (
                   <span className="legend-item">
                     <span className="legend-line-dash" />
-                    Naive Order ({activeDay.unoptimizedDistanceKm} km)
+                    Naive ({activeDay.unoptimizedDistanceKm} km)
                   </span>
                 )}
                 <span className="legend-item">

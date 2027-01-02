@@ -2,11 +2,13 @@ import type {
   AgentTraceStep,
   DiffChange,
   DisruptionEvent,
+  PlaceCandidate,
+  RecoveryBranch,
   ScheduledActivity,
   TripDiff,
   TripState,
 } from '../types';
-import { formatMinutesToTime, getDayOfWeek, parseTimeToMinutes } from './geo';
+import { formatMinutesToTime, formatMoney, getDayOfWeek, parseTimeToMinutes } from './geo';
 import { optimizeDayOrder, recalcDayTotalsOnly, scheduleDayTimings } from './optimizer';
 import { computeTripCosts, findBestBackup } from './planner';
 import { auditTripConflicts, computeTelemetry } from './validator';
@@ -646,4 +648,313 @@ export function insertPlaceIntoDay(trip: TripState, placeId: string, dayNumber: 
   ].slice(0, 30);
 
   return finalizeTrip(next, strike);
+}
+
+/** Moves a slot up or down manually inside a day and recomputes timings, legs, and conflicts live. */
+export function moveSlotInDay(
+  trip: TripState,
+  dayNumber: number,
+  fromIdx: number,
+  toIdx: number
+): TripState {
+  const next = cloneTrip(trip);
+  const day = next.days.find((d) => d.dayNumber === dayNumber);
+  if (!day || fromIdx < 0 || toIdx < 0 || fromIdx >= day.activities.length || toIdx >= day.activities.length) {
+    return trip;
+  }
+  const strike = next.disruptionsApplied.includes('Transit Strike');
+  const [moved] = day.activities.splice(fromIdx, 1);
+  day.activities.splice(toIdx, 0, moved);
+
+  const res = scheduleDayTimings(day.activities, next.hotel, next.constraints.travelers, {
+    transitStrike: strike,
+    transitBaseUSD: next.destination.transitBaseUSD,
+  });
+  day.activities = res.activities;
+  day.dayCostUSD = res.dayCostUSD;
+  day.dayDistanceKm = res.dayDistanceKm;
+  day.dayTravelMin = res.dayTravelMin;
+
+  next.trace = [
+    traceStep(
+      'HoursAuditor',
+      `Reordered Day ${dayNumber}: ${moved.place.name} → stop #${toIdx + 1}`,
+      `Recalculated travel buffers, route km (${res.dayDistanceKm} km), and conflict alerts.`,
+      15,
+      'done'
+    ),
+    ...next.trace,
+  ].slice(0, 30);
+
+  return finalizeTrip(next, strike);
+}
+
+/** Moves an activity slot from its current day to another day and re-optimizes both days. */
+export function moveSlotToDay(trip: TripState, slotId: string, targetDayNumber: number): TripState {
+  const next = cloneTrip(trip);
+  const strike = next.disruptionsApplied.includes('Transit Strike');
+  const sourceDay = next.days.find((d) => d.activities.some((a) => a.slotId === slotId));
+  const targetDay = next.days.find((d) => d.dayNumber === targetDayNumber);
+  if (!sourceDay || !targetDay || sourceDay.dayNumber === targetDay.dayNumber) return trip;
+
+  const idx = sourceDay.activities.findIndex((a) => a.slotId === slotId);
+  if (idx < 0) return trip;
+  const [moved] = sourceDay.activities.splice(idx, 1);
+  targetDay.activities.push(moved);
+
+  for (const d of [sourceDay, targetDay]) {
+    const ord = optimizeDayOrder(d.activities, next.hotel.coords, {
+      transitStrike: strike,
+      transitBaseUSD: next.destination.transitBaseUSD,
+    });
+    const res = scheduleDayTimings(ord, next.hotel, next.constraints.travelers, {
+      transitStrike: strike,
+      transitBaseUSD: next.destination.transitBaseUSD,
+    });
+    d.activities = res.activities;
+    d.dayCostUSD = res.dayCostUSD;
+    d.dayDistanceKm = res.dayDistanceKm;
+    d.dayTravelMin = res.dayTravelMin;
+  }
+
+  next.trace = [
+    traceStep(
+      'GeoClusterer',
+      `Moved ${moved.place.name} (Day ${sourceDay.dayNumber} → Day ${targetDayNumber})`,
+      `Re-clustered and re-optimized route loops for both affected days.`,
+      24,
+      'fixed'
+    ),
+    ...next.trace,
+  ].slice(0, 30);
+
+  return finalizeTrip(next, strike);
+}
+
+/** Evaluates how cleanly a custom activity fits into each day (detour km, budget delta, stop load). */
+export function evaluateSlotFit(
+  trip: TripState,
+  candidate: PlaceCandidate
+): Array<{
+  dayNumber: number;
+  detourKm: number;
+  costDeltaUSD: number;
+  stopCountAfter: number;
+  fitsComfortably: boolean;
+  recommended: boolean;
+}> {
+  const results = trip.days.map((d) => {
+    const testTrip = addCustomActivityToDay(trip, candidate, d.dayNumber, true);
+    const updatedDay = testTrip.days.find((x) => x.dayNumber === d.dayNumber)!;
+    const detourKm = Number((updatedDay.dayDistanceKm - d.dayDistanceKm).toFixed(1));
+    const costDeltaUSD = Number((testTrip.totalEstimatedCostUSD - trip.totalEstimatedCostUSD).toFixed(2));
+    const stopCountAfter = updatedDay.activities.length;
+    const fitsComfortably = stopCountAfter <= 5 && updatedDay.dayTravelMin <= 145;
+    return {
+      dayNumber: d.dayNumber,
+      detourKm,
+      costDeltaUSD,
+      stopCountAfter,
+      fitsComfortably,
+      recommended: false,
+    };
+  });
+  const best = [...results].sort(
+    (a, b) => a.detourKm + (a.stopCountAfter > 5 ? 8 : 0) - (b.detourKm + (b.stopCountAfter > 5 ? 8 : 0))
+  )[0];
+  if (best) best.recommended = true;
+  return results;
+}
+
+/** Inserts a user-created custom activity into a selected day and adds it to the trip's place pool. */
+export function addCustomActivityToDay(
+  trip: TripState,
+  place: PlaceCandidate,
+  dayNumber: number,
+  silent = false
+): TripState {
+  const next = cloneTrip(trip);
+  const day = next.days.find((d) => d.dayNumber === dayNumber);
+  if (!day) return trip;
+  const strike = next.disruptionsApplied.includes('Transit Strike');
+
+  if (!next.destination.places.some((p) => p.id === place.id)) {
+    next.destination.places.push(place);
+  }
+
+  const newSlot: ScheduledActivity = {
+    slotId: `custom-${dayNumber}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    place,
+    startTime: '14:00',
+    endTime: '15:15',
+    locked: false,
+    status: 'planned',
+    travelFromPrevMin: 0,
+    travelFromPrevKm: 0,
+    travelModeFromPrev: 'none',
+    travelCostUSD: 0,
+    estimatedTotalCostUSD: 0,
+  };
+  day.activities.push(newSlot);
+
+  const ord = optimizeDayOrder(day.activities, next.hotel.coords, {
+    transitStrike: strike,
+    transitBaseUSD: next.destination.transitBaseUSD,
+  });
+  const res = scheduleDayTimings(ord, next.hotel, next.constraints.travelers, {
+    transitStrike: strike,
+    transitBaseUSD: next.destination.transitBaseUSD,
+  });
+  day.activities = res.activities;
+  day.dayCostUSD = res.dayCostUSD;
+  day.dayDistanceKm = res.dayDistanceKm;
+  day.dayTravelMin = res.dayTravelMin;
+
+  if (!silent) {
+    next.trace = [
+      traceStep(
+        'CopilotTool',
+        `Added custom stop: ${place.name} (Day ${dayNumber})`,
+        `Re-ran 2-opt route sequence (${res.dayDistanceKm} km) and updated conflict & budget checks.`,
+        22,
+        'fixed'
+      ),
+      ...next.trace,
+    ].slice(0, 30);
+  }
+
+  return finalizeTrip(next, strike);
+}
+
+/**
+ * Generates 3 selectable recovery branches when a disruption hits:
+ *  - Balanced Recovery (default smart shift/swap)
+ *  - Budget-First (swaps priciest stop for free/cheapest alternative)
+ *  - All-Indoor Comfort (moves remaining outdoor stops indoors)
+ */
+export function simulateRecoveryBranches(
+  currentTrip: TripState,
+  event: DisruptionEvent
+): RecoveryBranch[] {
+  const balanced = simulateDisruption(currentTrip, event);
+  const cur = currentTrip.constraints.displayCurrency;
+
+  // Branch 2: Budget-First
+  const budgetTrip = cloneTrip(balanced.afterTrip);
+  const usedBudget = new Set(budgetTrip.days.flatMap((d) => d.activities.map((a) => a.place.id)));
+  const cheapChanges: DiffChange[] = [...balanced.changes];
+  const dayForCheap = budgetTrip.days.find((d) => d.dayNumber === (event.dayNumber ?? 1)) ?? budgetTrip.days[0];
+  const freePool = budgetTrip.destination.places
+    .filter((p) => !usedBudget.has(p.id) && p.costUSD <= 6)
+    .sort((a, b) => a.costUSD - b.costUSD);
+
+  const priciest = [...dayForCheap.activities]
+    .filter((a) => a.place.costUSD >= 8 && a.status !== 'cancelled')
+    .sort((a, b) => b.place.costUSD - a.place.costUSD)[0];
+  const cheapSub = freePool[0];
+  if (priciest && cheapSub) {
+    usedBudget.add(cheapSub.id);
+    cheapChanges.push({
+      id: `branch-cheap-${priciest.slotId}`,
+      kind: 'swapped',
+      dayNumber: dayForCheap.dayNumber,
+      title: priciest.place.name,
+      before: `${priciest.place.name} (${formatMoney(priciest.place.costUSD, cur)}/pp)`,
+      after: `${cheapSub.name} (${formatMoney(cheapSub.costUSD, cur)}/pp)`,
+      reason: 'Budget-First branch swaps highest-cost stop to free/low-cost pick',
+    });
+    dayForCheap.activities = dayForCheap.activities.map((a) =>
+      a.slotId === priciest.slotId
+        ? { ...a, place: cheapSub, status: 'swapped', notes: `Budget-safe swap from ${priciest.place.name}` }
+        : a
+    );
+    const ord = optimizeDayOrder(dayForCheap.activities, budgetTrip.hotel.coords, {
+      transitBaseUSD: budgetTrip.destination.transitBaseUSD,
+    });
+    dayForCheap.activities = scheduleDayTimings(ord, budgetTrip.hotel, budgetTrip.constraints.travelers, {
+      transitBaseUSD: budgetTrip.destination.transitBaseUSD,
+    }).activities;
+    finalizeTrip(budgetTrip, budgetTrip.disruptionsApplied.includes('Transit Strike'));
+  }
+
+  const budgetDiff: TripDiff = {
+    ...balanced,
+    afterTrip: budgetTrip,
+    changes: cheapChanges,
+    deltaCostUSD: Number((budgetTrip.totalEstimatedCostUSD - currentTrip.totalEstimatedCostUSD).toFixed(2)),
+    deltaDistanceKm: Number((budgetTrip.telemetry.totalDistanceKm - currentTrip.telemetry.totalDistanceKm).toFixed(1)),
+    deltaTravelMin: budgetTrip.telemetry.totalTravelMin - currentTrip.telemetry.totalTravelMin,
+    afterHealthScore: budgetTrip.telemetry.healthScore,
+    summaryHeadline: `Budget-First branch protects spend while resolving "${event.label}".`,
+  };
+
+  // Branch 3: All-Indoor Comfort
+  const indoorTrip = cloneTrip(balanced.afterTrip);
+  const usedIndoor = new Set(indoorTrip.days.flatMap((d) => d.activities.map((a) => a.place.id)));
+  const indoorChanges: DiffChange[] = [...balanced.changes];
+  const dayForIndoor = indoorTrip.days.find((d) => d.dayNumber === (event.dayNumber ?? 1)) ?? indoorTrip.days[0];
+  let swappedIndoor = 0;
+
+  dayForIndoor.activities = dayForIndoor.activities.map((a) => {
+    if (a.place.indoor || a.status === 'cancelled') return a;
+    const weekday = getDayOfWeek(dayForIndoor.date);
+    const shelter = indoorTrip.destination.places.find(
+      (p) => p.indoor && !usedIndoor.has(p.id) && !p.closedDays.includes(weekday)
+    );
+    if (!shelter) return a;
+    usedIndoor.add(shelter.id);
+    swappedIndoor++;
+    indoorChanges.push({
+      id: `branch-in-${a.slotId}`,
+      kind: 'swapped',
+      dayNumber: dayForIndoor.dayNumber,
+      title: a.place.name,
+      before: `${a.place.name} (Outdoor)`,
+      after: `${shelter.name} (Indoor)`,
+      reason: 'Max-comfort branch shelters remaining outdoor stop indoors',
+    });
+    return { ...a, place: shelter, status: 'swapped', notes: `Indoor comfort swap from ${a.place.name}` };
+  });
+
+  if (swappedIndoor > 0) {
+    const ord = optimizeDayOrder(dayForIndoor.activities, indoorTrip.hotel.coords, {
+      transitBaseUSD: indoorTrip.destination.transitBaseUSD,
+    });
+    dayForIndoor.activities = scheduleDayTimings(ord, indoorTrip.hotel, indoorTrip.constraints.travelers, {
+      transitBaseUSD: indoorTrip.destination.transitBaseUSD,
+    }).activities;
+    finalizeTrip(indoorTrip, indoorTrip.disruptionsApplied.includes('Transit Strike'));
+  }
+
+  const indoorDiff: TripDiff = {
+    ...balanced,
+    afterTrip: indoorTrip,
+    changes: indoorChanges,
+    deltaCostUSD: Number((indoorTrip.totalEstimatedCostUSD - currentTrip.totalEstimatedCostUSD).toFixed(2)),
+    deltaDistanceKm: Number((indoorTrip.telemetry.totalDistanceKm - currentTrip.telemetry.totalDistanceKm).toFixed(1)),
+    deltaTravelMin: indoorTrip.telemetry.totalTravelMin - currentTrip.telemetry.totalTravelMin,
+    afterHealthScore: indoorTrip.telemetry.healthScore,
+    summaryHeadline: `All-Indoor branch shelters Day ${dayForIndoor.dayNumber} with maximum weather protection.`,
+  };
+
+  return [
+    {
+      id: 'balanced',
+      label: 'Balanced Recovery',
+      subtitle: 'Keeps top must-sees & minimal detour',
+      diff: balanced,
+    },
+    {
+      id: 'budget',
+      label: 'Budget-First',
+      subtitle: 'Swaps priciest stop to protect spend',
+      diff: budgetDiff,
+    },
+    {
+      id: 'indoor',
+      label: 'All-Indoor Comfort',
+      subtitle: 'Moves remaining outdoor stops inside',
+      diff: indoorDiff,
+    },
+  ];
 }

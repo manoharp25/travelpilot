@@ -4,10 +4,16 @@ const EARTH_RADIUS_KM = 6371;
 
 export const CURRENCY_RATES_FROM_USD: Record<CurrencyCode, number> = {
   USD: 1,
-  INR: 84,
-  EUR: 0.92,
-  JPY: 152,
+  INR: 93.5,
+  EUR: 0.94,
+  JPY: 162,
 };
+
+export function setLiveFxRates(rates: Partial<Record<CurrencyCode, number>>): void {
+  if (rates.INR && rates.INR > 10) CURRENCY_RATES_FROM_USD.INR = rates.INR;
+  if (rates.EUR && rates.EUR > 0.2) CURRENCY_RATES_FROM_USD.EUR = rates.EUR;
+  if (rates.JPY && rates.JPY > 20) CURRENCY_RATES_FROM_USD.JPY = rates.JPY;
+}
 
 export const CURRENCY_SYMBOLS: Record<CurrencyCode, string> = {
   USD: '$',

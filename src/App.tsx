@@ -9,13 +9,13 @@ import {
   Compass,
   Cpu,
   Download,
+  Globe,
   KeyRound,
   Map as MapIcon,
   MessageSquare,
   PlaneLanding,
   RotateCcw,
   Share2,
-  SlidersHorizontal,
   Sparkles,
   TrainFront,
   Users,
@@ -25,12 +25,16 @@ import {
 import { DESTINATIONS, getDestinationById } from './data/destinations';
 import { buildTripPlan } from './agent/planner';
 import {
+  addCustomActivityToDay,
   applyBackupSwap,
   insertPlaceIntoDay,
+  moveSlotInDay,
+  moveSlotToDay,
   reoptimizeAllDays,
-  simulateDisruption,
+  simulateRecoveryBranches,
 } from './agent/disruptionEngine';
 import { fetchDestinationWeather } from './agent/weather';
+import { fetchLiveFxRates } from './agent/liveData';
 import { formatMoney } from './agent/geo';
 import { runTripCopilot } from './agent/chatAgent';
 import { getSavedGeminiKey, saveGeminiKey } from './agent/llmClient';
@@ -38,6 +42,8 @@ import type {
   ChatActionButton,
   ChatMessage,
   DisruptionEvent,
+  PlaceCandidate,
+  RecoveryBranch,
   TripConstraints,
   TripDiff,
   TripState,
@@ -49,6 +55,7 @@ import { AgentTraceView } from './components/AgentTraceView';
 import { DiffPreviewModal } from './components/DiffPreviewModal';
 import { CopilotPanel } from './components/CopilotPanel';
 import { TripSetupModal } from './components/TripSetupModal';
+import { AddActivityModal } from './components/AddActivityModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ShareCardModal } from './components/ShareCardModal';
 
@@ -101,14 +108,16 @@ export default function App() {
   const [history, setHistory] = useState<TripState[]>([]);
   const [activeTab, setActiveTab] = useState<TabId>('itinerary');
   const [activeDayNumber, setActiveDayNumber] = useState<number>(1);
-  const [pendingDiff, setPendingDiff] = useState<TripDiff | null>(null);
+  const [pendingBranches, setPendingBranches] = useState<RecoveryBranch[] | null>(null);
   const [showSetup, setShowSetup] = useState(false);
+  const [showAddActivity, setShowAddActivity] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showShareCard, setShowShareCard] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [geminiKey, setGeminiKey] = useState<string>(getSavedGeminiKey);
   const [toast, setToast] = useState<string | null>(null);
   const [chatLoading, setChatLoading] = useState(false);
+  const [fxLiveDate, setFxLiveDate] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>(() => [
     {
       id: 'welcome',
@@ -124,7 +133,7 @@ export default function App() {
     setToast(msg);
     setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
-    }, 3200);
+    }, 3400);
   };
 
   // Persist trip to localStorage
@@ -136,7 +145,16 @@ export default function App() {
     }
   }, [trip]);
 
-  // Enrich with live Open-Meteo weather (zero API key) on initial load if not disrupted
+  // Fetch live Frankfurter FX rates (zero API key) once on mount
+  useEffect(() => {
+    fetchLiveFxRates().then((res) => {
+      if (res.updated && res.date) {
+        setFxLiveDate(res.date);
+      }
+    });
+  }, []);
+
+  // Enrich with live Open-Meteo weather (zero API key) on destination change if not disrupted
   useEffect(() => {
     let cancelled = false;
     const hasDisruptionWx = trip.days.some((d) => d.weather.source === 'disruption');
@@ -169,7 +187,9 @@ export default function App() {
 
     const wx = await fetchDestinationWeather(dest, c.startDate, c.durationDays);
     if (wx[0]?.source === 'open-meteo') {
-      setTrip((prev) => (prev.destination.id === destId && prev.version === fresh.version ? buildTripPlan(c, wx) : prev));
+      setTrip((prev) =>
+        prev.destination.id === destId && prev.version === fresh.version ? buildTripPlan(c, wx) : prev
+      );
     }
   };
 
@@ -181,21 +201,21 @@ export default function App() {
     const rebuilt = buildTripPlan(nextConstraints, wx);
     setTrip(rebuilt);
     setActiveDayNumber(1);
-    showToast(`Rebuilt ${dest.name} plan · ${rebuilt.telemetry.savedDistanceKm} km saved`);
+    setActiveTab('itinerary');
+    showToast(`Built live ${dest.name} plan · ${rebuilt.telemetry.savedDistanceKm} km saved`);
   };
 
   const handleTriggerDisruption = (event: DisruptionEvent) => {
-    const diff = simulateDisruption(trip, event);
-    setPendingDiff(diff);
+    const branches = simulateRecoveryBranches(trip, event);
+    setPendingBranches(branches);
   };
 
-  const handleApplyDiff = () => {
-    if (!pendingDiff) return;
+  const handleApplyDiff = (selectedDiff: TripDiff) => {
     setHistory((h) => [trip, ...h].slice(0, 8));
-    setTrip(pendingDiff.afterTrip);
-    const label = pendingDiff.event.label;
-    setPendingDiff(null);
-    showToast(`Applied "${label}" · Health ${pendingDiff.afterHealthScore}/100`);
+    setTrip(selectedDiff.afterTrip);
+    const label = selectedDiff.event.label;
+    setPendingBranches(null);
+    showToast(`Applied "${label}" · Health ${selectedDiff.afterHealthScore}/100`);
   };
 
   const handleUndo = () => {
@@ -211,6 +231,30 @@ export default function App() {
     const next = applyBackupSwap(trip, slotId, backupPlaceId);
     setTrip(next);
     showToast('Swapped to Plan B & re-audited route');
+  };
+
+  const handleMoveSlot = (dayNumber: number, fromIdx: number, toIdx: number) => {
+    setHistory((h) => [trip, ...h].slice(0, 8));
+    const next = moveSlotInDay(trip, dayNumber, fromIdx, toIdx);
+    setTrip(next);
+    showToast(`Reordered Day ${dayNumber} · Route & conflicts updated`);
+  };
+
+  const handleMoveSlotToDay = (slotId: string, targetDayNumber: number) => {
+    setHistory((h) => [trip, ...h].slice(0, 8));
+    const next = moveSlotToDay(trip, slotId, targetDayNumber);
+    setTrip(next);
+    setActiveDayNumber(targetDayNumber);
+    showToast(`Moved stop to Day ${targetDayNumber} & re-optimized both days`);
+  };
+
+  const handleAddCustomActivity = (place: PlaceCandidate, dayNumber: number) => {
+    setShowAddActivity(false);
+    setHistory((h) => [trip, ...h].slice(0, 8));
+    const next = addCustomActivityToDay(trip, place, dayNumber);
+    setTrip(next);
+    setActiveDayNumber(dayNumber);
+    showToast(`Inserted "${place.name}" into Day ${dayNumber} & optimized`);
   };
 
   const handleReoptimize = () => {
@@ -273,6 +317,10 @@ export default function App() {
   const healthClass =
     trip.telemetry.healthScore >= 85 ? '' : trip.telemetry.healthScore >= 65 ? 'warn' : 'crit';
   const activeWx = trip.days[Math.min(activeDayNumber - 1, trip.days.length - 1)]?.weather;
+  const isCustomCity = !DESTINATIONS.some((d) => d.id === trip.destination.id);
+  const heroSrc = isCustomCity
+    ? trip.destination.heroImage
+    : getDestinationById(trip.destination.id).heroImage;
 
   return (
     <div className="app-shell">
@@ -300,6 +348,11 @@ export default function App() {
                 {d.name}
               </button>
             ))}
+            {isCustomCity && (
+              <button className="dest-pill active" onClick={() => setShowSetup(true)}>
+                {trip.destination.name} (Live)
+              </button>
+            )}
           </div>
 
           <div className="topbar-actions">
@@ -330,8 +383,8 @@ export default function App() {
               className="btn btn-dark btn-sm"
               onClick={() => setShowSetup(true)}
             >
-              <SlidersHorizontal size={13} />
-              Edit Trip
+              <Globe size={13} />
+              Plan Any City
             </button>
           </div>
         </div>
@@ -339,18 +392,30 @@ export default function App() {
 
       <main className="app-main">
         {/* Editorial Destination Hero + Core Telemetry */}
-        <section className="hero-strip">
-          <img
-            key={trip.destination.id}
-            src={getDestinationById(trip.destination.id).heroImage}
-            alt={`${trip.destination.name}, ${trip.destination.country}`}
-            className="hero-bg"
-          />
+        <section
+          className="hero-strip"
+          style={{
+            background: 'linear-gradient(135deg, #1b2838 0%, #0f4c81 60%, #0c7457 100%)',
+          }}
+        >
+          {heroSrc && (
+            <img
+              key={trip.destination.id}
+              src={heroSrc}
+              alt={`${trip.destination.name}, ${trip.destination.country}`}
+              className="hero-bg"
+              onError={(e) => {
+                e.currentTarget.style.display = 'none';
+              }}
+            />
+          )}
           <div className="hero-scrim" />
           <div className="hero-content">
             <div>
               <div className="hero-eyebrow">
                 {trip.destination.regionLabel} · {trip.destination.country} · Trip v{trip.version}
+                {fxLiveDate ? ` · Live FX` : ''}
+                {isCustomCity ? ' · Live Wikipedia + Open-Meteo' : ''}
               </div>
               <h1 className="hero-title">{trip.destination.name}</h1>
               <div className="hero-meta">
@@ -407,7 +472,7 @@ export default function App() {
             <div>
               <div className="disruption-title">Live Disruption Lab</div>
               <div className="disruption-desc">
-                Stress-test your itinerary with real-world chaos &amp; preview the agent&apos;s What-If diff.
+                Trigger chaos &amp; compare 3 recovery branches (Balanced · Budget-First · All-Indoor).
               </div>
             </div>
           </div>
@@ -556,6 +621,9 @@ export default function App() {
             onSwapBackup={handleSwapBackup}
             onTriggerDisruption={handleTriggerDisruption}
             onReoptimize={handleReoptimize}
+            onMoveSlot={handleMoveSlot}
+            onMoveSlotToDay={handleMoveSlotToDay}
+            onOpenAddActivity={() => setShowAddActivity(true)}
           />
         )}
         {activeTab === 'bookings' && (
@@ -592,11 +660,11 @@ export default function App() {
       />
 
       {/* Modals */}
-      {pendingDiff && (
+      {pendingBranches && (
         <DiffPreviewModal
-          diff={pendingDiff}
+          branches={pendingBranches}
           onApply={handleApplyDiff}
-          onDiscard={() => setPendingDiff(null)}
+          onDiscard={() => setPendingBranches(null)}
         />
       )}
       {showSetup && (
@@ -604,6 +672,14 @@ export default function App() {
           initial={trip.constraints}
           onSave={handleRebuildConstraints}
           onClose={() => setShowSetup(false)}
+        />
+      )}
+      {showAddActivity && (
+        <AddActivityModal
+          trip={trip}
+          activeDayNumber={activeDayNumber}
+          onAdd={handleAddCustomActivity}
+          onClose={() => setShowAddActivity(false)}
         />
       )}
       {showSettings && (

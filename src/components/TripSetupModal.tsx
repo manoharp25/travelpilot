@@ -1,8 +1,13 @@
 import { useState } from 'react';
-import { X } from 'lucide-react';
-import { DESTINATIONS, getDestinationById } from '../data/destinations';
+import { Globe, Loader2, Search, X } from 'lucide-react';
+import { DESTINATIONS, getAllDestinations, getDestinationById } from '../data/destinations';
 import type { CurrencyCode, InterestTag, PaceLevel, TripConstraints } from '../types';
 import { CURRENCY_RATES_FROM_USD, CURRENCY_SYMBOLS } from '../agent/geo';
+import {
+  buildDynamicDestination,
+  searchCitiesLive,
+  type CitySearchResult,
+} from '../agent/liveData';
 
 interface Props {
   initial: TripConstraints;
@@ -24,6 +29,13 @@ const ALL_INTERESTS: InterestTag[] = [
 
 export function TripSetupModal({ initial, onSave, onClose }: Props) {
   const [draft, setDraft] = useState<TripConstraints>({ ...initial });
+  const [allDests, setAllDests] = useState(() => getAllDestinations());
+  const [cityQuery, setCityQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<CitySearchResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [buildingCity, setBuildingCity] = useState(false);
+  const [searchMsg, setSearchMsg] = useState<string | null>(null);
+
   const dest = getDestinationById(draft.destinationId);
   const rate = CURRENCY_RATES_FROM_USD[draft.displayCurrency];
   const displayBudget = Math.round(draft.totalBudgetUSD * rate);
@@ -36,14 +48,45 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
     });
   };
 
+  const handleCitySearch = async () => {
+    const q = cityQuery.trim();
+    if (q.length < 2) return;
+    setSearching(true);
+    setSearchMsg(null);
+    const results = await searchCitiesLive(q);
+    setSearchResults(results);
+    setSearching(false);
+    if (results.length === 0) {
+      setSearchMsg(`No cities matched "${q}". Try adding the country (e.g., "Goa India" or "Paris France").`);
+    }
+  };
+
+  const handleSelectLiveCity = async (city: CitySearchResult) => {
+    setBuildingCity(true);
+    setSearchMsg(`Fetching real landmarks, coordinates, & photos for ${city.name}…`);
+    const catalog = await buildDynamicDestination(city);
+    setAllDests(getAllDestinations());
+    setDraft((prev) => ({
+      ...prev,
+      destinationId: catalog.id,
+      customDestinationName: catalog.name,
+      hotelId: catalog.hotels[0].id,
+      displayCurrency: catalog.defaultCurrency,
+    }));
+    setSearchResults([]);
+    setCityQuery('');
+    setBuildingCity(false);
+    setSearchMsg(`Ready! Loaded ${catalog.places.length} real places for ${catalog.name}. Click "Rebuild" below.`);
+  };
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit Trip Constraints">
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Plan Any Destination or Edit Constraints">
       <div className="modal-panel">
         <div className="modal-head">
           <div>
-            <h2>Plan or Modify Trip Constraints</h2>
+            <h2>Plan Any City or Modify Constraints</h2>
             <p style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 3 }}>
-              TravelPilot will re-cluster neighborhoods, optimize 2-opt routes, pair backups, and re-audit conflicts.
+              Pick a curated showcase or search <strong>any city on Earth</strong> — powered live by Wikipedia GeoSearch, Open-Meteo, Frankfurter FX &amp; OSRM.
             </p>
           </div>
           <button className="btn btn-subtle btn-sm" onClick={onClose} aria-label="Close">
@@ -52,9 +95,72 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
         </div>
 
         <div className="modal-body">
+          {/* Dynamic Any-City Search */}
+          <div
+            style={{
+              padding: '12px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--bg-canvas)',
+              border: '1px solid var(--border-hairline)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700 }}>
+              <Globe size={14} color="#0f4c81" />
+              Search Any Destination Worldwide (Live Internet Data)
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                id="any-city-input"
+                className="copilot-input"
+                placeholder="Type any city: Udaipur, Tokyo, Paris, Rome, Bali, Manali…"
+                value={cityQuery}
+                onChange={(e) => setCityQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleCitySearch();
+                  }
+                }}
+              />
+              <button
+                id="any-city-search-btn"
+                type="button"
+                className="btn btn-dark btn-sm"
+                onClick={handleCitySearch}
+                disabled={searching || buildingCity}
+              >
+                {searching || buildingCity ? <Loader2 size={14} className="spin" /> : <Search size={14} />}
+                Search
+              </button>
+            </div>
+            {searchMsg && (
+              <div style={{ fontSize: 12, color: buildingCity ? '#0f4c81' : '#0c7457', fontWeight: 600 }}>
+                {searchMsg}
+              </div>
+            )}
+            {searchResults.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {searchResults.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className="chip-prompt"
+                    disabled={buildingCity}
+                    onClick={() => handleSelectLiveCity(c)}
+                  >
+                    {c.name}{c.region && c.region !== c.name ? `, ${c.region}` : ''} ({c.country})
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="setup-dest">Destination</label>
+              <label htmlFor="setup-dest">Active Destination</label>
               <select
                 id="setup-dest"
                 value={draft.destinationId}
@@ -68,11 +174,24 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
                   }));
                 }}
               >
-                {DESTINATIONS.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}, {d.country}
-                  </option>
-                ))}
+                <optgroup label="Curated Showcases">
+                  {DESTINATIONS.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}, {d.country}
+                    </option>
+                  ))}
+                </optgroup>
+                {allDests.filter((d) => !DESTINATIONS.some((b) => b.id === d.id)).length > 0 && (
+                  <optgroup label="Live Searched Destinations">
+                    {allDests
+                      .filter((d) => !DESTINATIONS.some((b) => b.id === d.id))
+                      .map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}, {d.country} (Live)
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
               </select>
             </div>
 
@@ -144,7 +263,7 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
             </div>
 
             <div className="field">
-              <label htmlFor="setup-currency">Currency</label>
+              <label htmlFor="setup-currency">Currency (Live FX)</label>
               <select
                 id="setup-currency"
                 value={draft.displayCurrency}
@@ -224,6 +343,7 @@ export function TripSetupModal({ initial, onSave, onClose }: Props) {
           <button
             id="rebuild-trip-btn"
             className="btn btn-primary"
+            disabled={buildingCity}
             onClick={() => onSave(draft)}
           >
             Rebuild Optimized Itinerary

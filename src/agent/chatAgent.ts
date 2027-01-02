@@ -228,8 +228,9 @@ export async function runTripCopilot(
   }
 
   // Optional upgrade: enhance response with live Gemini 2.5 Flash grounded in real itinerary JSON
+  const summary = buildItinerarySummary(trip);
   if (geminiApiKey.trim()) {
-    const sys = `You are TravelPilot, a concise, sharp agentic travel assistant. Answer strictly using the live itinerary facts below. Format crisply with bullet points, max 120 words. Keep currency symbols exact.\n\nLIVE TRIP STATE:\n${buildItinerarySummary(trip)}`;
+    const sys = `You are TravelPilot, a concise, sharp agentic travel assistant. Answer strictly using the live itinerary facts below. Format crisply with bullet points, max 120 words. Keep currency symbols exact.\n\nLIVE TRIP STATE:\n${summary}`;
     const llmText = await callGeminiFree(question, sys, geminiApiKey);
     if (llmText) {
       return {
@@ -241,6 +242,34 @@ export async function runTripCopilot(
         engine: 'gemini',
         actions,
       };
+    }
+  } else {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ question, context: summary }),
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const json = await res.json();
+        if (typeof json?.text === 'string' && json.text.trim()) {
+          return {
+            id: `msg-${Date.now()}`,
+            role: 'assistant',
+            text: json.text.trim(),
+            timestamp: nowStamp(),
+            toolsUsed: [...toolsUsed, 'gemini-server'],
+            engine: 'gemini',
+            actions,
+          };
+        }
+      }
+    } catch {
+      // Pure local/offline mode — use grounded deterministic response below
     }
   }
 

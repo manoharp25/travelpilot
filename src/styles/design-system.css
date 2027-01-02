@@ -1546,6 +1546,80 @@ button {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
 }
 
+.tp-replay-beacon {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #0f4c81;
+  border: 3px solid #fff;
+  box-shadow: 0 0 0 6px rgba(15, 76, 129, 0.25), 0 4px 12px rgba(0, 0, 0, 0.35);
+  animation: pulseBeacon 1.1s ease-in-out infinite;
+}
+
+@keyframes pulseBeacon {
+  0%, 100% {
+    box-shadow: 0 0 0 4px rgba(15, 76, 129, 0.3), 0 4px 12px rgba(0, 0, 0, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 11px rgba(15, 76, 129, 0.1), 0 4px 12px rgba(0, 0, 0, 0.35);
+  }
+}
+
+.tp-pin-active {
+  transform: scale(1.22);
+  box-shadow: 0 0 0 5px rgba(15, 76, 129, 0.28), 0 6px 14px rgba(0, 0, 0, 0.35);
+}
+
+.slot-row.replaying {
+  border-color: var(--accent-cobalt);
+  box-shadow: 0 0 0 3px var(--accent-cobalt-soft);
+  background: #ffffff;
+}
+
+.icon-mini-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.14s ease;
+}
+
+.icon-mini-btn:hover:not(:disabled) {
+  border-color: var(--accent-cobalt);
+  color: var(--accent-cobalt);
+  background: var(--accent-cobalt-soft);
+}
+
+.icon-mini-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.day-move-select {
+  padding: 4px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.spin {
+  animation: tpSpin 0.85s linear infinite;
+}
+
+@keyframes tpSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 /* Responsive */
 @media (max-width: 1080px) {
   .split-grid {

@@ -282,6 +282,13 @@ export interface TripDiff {
   reasoningSteps: AgentTraceStep[];
 }
 
+export interface RecoveryBranch {
+  id: 'balanced' | 'budget' | 'indoor';
+  label: string;
+  subtitle: string;
+  diff: TripDiff;
+}
+
 export interface ChatActionButton {
   label: string;
   kind: 'preview_disruption' | 'insert_place' | 'swap_backup' | 'optimize' | 'jump_day';

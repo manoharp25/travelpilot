@@ -1231,6 +1231,36 @@ export const DESTINATIONS: DestinationCatalog[] = [
   },
 ];
 
-export function getDestinationById(id: string): DestinationCatalog {
-  return DESTINATIONS.find((d) => d.id === id) ?? DESTINATIONS[0];
+const CUSTOM_DEST_KEY = 'travelpilot_custom_destinations_v1';
+
+function loadCustomDestinations(): DestinationCatalog[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_DEST_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
+
+export function getAllDestinations(): DestinationCatalog[] {
+  const custom = loadCustomDestinations();
+  return [...DESTINATIONS, ...custom];
+}
+
+export function registerCustomDestination(dest: DestinationCatalog): void {
+  try {
+    const existing = loadCustomDestinations().filter((d) => d.id !== dest.id);
+    const next = [dest, ...existing].slice(0, 6);
+    localStorage.setItem(CUSTOM_DEST_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getDestinationById(id: string): DestinationCatalog {
+  const all = getAllDestinations();
+  return all.find((d) => d.id === id) ?? DESTINATIONS[0];
+}
+
